@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import Retell from 'retell-sdk';
+import { isAllowedAppointmentResponse } from '../src/retell-appointment-response.js';
 
 const maxRequestBytes = 2 * 1024 * 1024;
 const maxResponseBytes = 16 * 1024;
@@ -10,10 +11,6 @@ const operationFields = new Map([
   ['BookAppointment', ['customer_name', 'phone_number', 'location', 'postcode', 'job_type', 'issue_details', 'appointment_time']],
   ['RescheduleAppointment', ['customer_name', 'phone_number', 'current_appointment_time', 'new_appointment_time']],
   ['CancelAppointment', ['customer_name', 'phone_number', 'current_appointment_time']],
-]);
-const responseFields = new Set([
-  'status', 'success', 'retryable', 'result', 'field', 'booked',
-  'event_id', 'appointment_start', 'appointment_end', 'available_times',
 ]);
 const uncertainty = {
   status: 'outcome_unknown',
@@ -109,8 +106,9 @@ export function createGateway({
   return async function gateway(request) {
     const started = performance.now();
     const requestId = randomUUID();
+    let stage = 'before_claim';
     const send = (outcome, status, body, headers = {}) => {
-      log({ event: 'retell_appointments', request_id: requestId, outcome, duration_ms: Math.round(performance.now() - started) });
+      log({ event: 'retell_appointments', request_id: requestId, stage, outcome, duration_ms: Math.round(performance.now() - started) });
       return Response.json(body, { status, headers: { 'Cache-Control': 'no-store', ...headers } });
     };
 
@@ -182,11 +180,22 @@ export function createGateway({
       if (!await claimDelivery(fetcher, redisUrl, redisToken, `atlas:retell-appointments:v1:${fingerprint}`, deadline)) {
         return send('duplicate_delivery', 200, uncertainty);
       }
-      deadline.throwIfAborted();
     } catch {
+      stage = 'claim_unconfirmed';
       return unavailable('replay_store_error');
     }
 
+    stage = 'claimed_not_dispatched';
+    if (deadline.aborted) {
+      return send('deadline_before_dispatch', 200, {
+        status: 'appointment_unavailable',
+        success: false,
+        retryable: false,
+        result: 'The appointment service is unavailable for this request. No appointment has been changed. Do not automatically retry.',
+      });
+    }
+
+    stage = 'dispatched_unknown';
     try {
       const downstream = await fetcher(destination, {
         method: 'POST',
@@ -195,15 +204,15 @@ export function createGateway({
         body: JSON.stringify(payload),
         signal: deadline,
       });
-      if (!downstream.ok || !isJson(downstream.headers.get('content-type'))) {
+      if (downstream.status !== 200 || !isJson(downstream.headers.get('content-type'))) {
         return send('upstream_response_rejected', 200, uncertainty);
       }
       const result = JSON.parse(await readBody(downstream, maxResponseBytes, deadline));
-      if (!result || typeof result.result !== 'string' || !result.result.trim() ||
-          Object.keys(result).some(field => !responseFields.has(field))) {
+      if (!isAllowedAppointmentResponse(result, payload.name)) {
         return send('upstream_response_rejected', 200, uncertainty);
       }
-      return send('complete', downstream.status, result);
+      stage = 'dispatched_confirmed';
+      return send('complete', 200, result);
     } catch {
       return send(deadline.aborted ? 'upstream_timeout' : 'upstream_error', 200, uncertainty);
     }
