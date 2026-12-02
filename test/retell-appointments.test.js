@@ -1,0 +1,279 @@
+import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
+import { setTimeout } from 'node:timers/promises';
+import { test } from 'node:test';
+import Retell from 'retell-sdk';
+import endpoint, { createGateway } from '../api/retell-appointments.js';
+
+const env = {
+  RETELL_WEBHOOK_SIGNING_KEY: 'synthetic-signing-key',
+  ATLAS_N8N_APPOINTMENTS_URL: 'https://example.test/webhook/appointments',
+  ATLAS_N8N_GATEWAY_TOKEN: 'synthetic-gateway-token',
+  UPSTASH_REDIS_REST_URL: 'https://redis.example.test',
+  UPSTASH_REDIS_REST_TOKEN: 'synthetic-redis-token',
+};
+const agent = 'agent_synthetic';
+const appointment = '2027-01-14T11:30:00Z';
+const common = { customer_name: 'Test Élodie 😀', phone_number: '+44 7700 900123' };
+const cases = {
+  BookAppointment: {
+    args: { ...common, location: 'Test address', postcode: 'AB1 2CD', job_type: 'Test job', issue_details: 'Test issue', appointment_time: appointment },
+    response: { status: 'booked', booked: true, event_id: 'fake-event', appointment_start: appointment, appointment_end: '2027-01-14T12:30:00Z', result: 'Booked.' },
+  },
+  RescheduleAppointment: {
+    args: { ...common, current_appointment_time: appointment, new_appointment_time: '2027-01-15T11:30:00Z' },
+    response: { result: 'The appointment has been rescheduled successfully.' },
+  },
+  CancelAppointment: {
+    args: { ...common, current_appointment_time: appointment },
+    response: { result: 'The appointment has been cancelled successfully.' },
+  },
+};
+
+function rawPayload(name = 'BookAppointment') {
+  return JSON.stringify({
+    name,
+    call: { agent_id: agent, transcript: 'synthetic-transcript', access_token: 'synthetic-call-token' },
+    args: { ...(cases[name]?.args ?? {}), extra: 'synthetic-extra' },
+  }, null, 2) + '\r\n';
+}
+
+async function signedRequest(body = rawPayload(), options = {}) {
+  const { signedBody = body } = options;
+  const signature = options.signature === undefined
+    ? await Retell.sign(signedBody, env.RETELL_WEBHOOK_SIGNING_KEY)
+    : options.signature;
+  const headers = {
+    'Content-Type': 'application/json; charset=utf-8',
+    'X-Atlas-Secret': 'synthetic-legacy-header',
+    'X-Atlas-Gateway-Token': 'synthetic-inbound-gateway-header',
+  };
+  if (signature !== null) headers['X-Retell-Signature'] = signature;
+  return new Request('https://gateway.example.test/api/retell-appointments', {
+    method: 'POST',
+    headers,
+    body,
+  });
+}
+
+function setup({ upstream, redis, deadlineMs, configuration = env } = {}) {
+  const claims = new Set();
+  const calls = [];
+  const logs = [];
+  const handler = createGateway({
+    env: configuration,
+    deadlineMs,
+    log: entry => logs.push(entry),
+    fetcher: async (url, options) => {
+      calls.push({ url: String(url), ...options });
+      if (url.hostname === 'redis.example.test') {
+        if (redis) return redis(options);
+        const [command, key, value, nx, ex, ttl] = JSON.parse(options.body);
+        assert.deepEqual([command, value, nx, ex, ttl], ['SET', '1', 'NX', 'EX', 660]);
+        assert.match(key, /^atlas:retell-appointments:v1:[0-9a-f]{64}$/);
+        assert.equal(options.headers.Authorization, 'Bearer synthetic-redis-token');
+        assert.equal(options.redirect, 'error');
+        if (claims.has(key)) return Response.json({ result: null });
+        claims.add(key);
+        return Response.json({ result: 'OK' });
+      }
+      assert.equal(String(url), env.ATLAS_N8N_APPOINTMENTS_URL);
+      return upstream ? upstream(options) : Response.json(cases.BookAppointment.response);
+    },
+  });
+  return { handler, calls, logs, upstreamCalls: () => calls.filter(call => call.url === env.ATLAS_N8N_APPOINTMENTS_URL) };
+}
+
+test('Vercel entry point exports a Web Fetch handler', () => {
+  assert.equal(typeof endpoint.fetch, 'function');
+});
+
+for (const [operation, fixture] of Object.entries(cases)) {
+  test(operation + ' preserves request and response contracts', async () => {
+    const { handler, calls, logs } = setup({ upstream: () => Response.json(fixture.response) });
+    const response = await handler(await signedRequest(rawPayload(operation)));
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), fixture.response);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].redirect, 'error');
+    assert.deepEqual(calls[1].headers, {
+      'Content-Type': 'application/json', 'X-Atlas-Gateway-Token': env.ATLAS_N8N_GATEWAY_TOKEN,
+    });
+    assert.deepEqual(JSON.parse(calls[1].body), { name: operation, call: { agent_id: agent }, args: fixture.args });
+    assert.deepEqual(Object.keys(logs[0]).sort(), ['duration_ms', 'event', 'outcome', 'request_id']);
+    assert.equal(logs[0].outcome, 'complete');
+  });
+}
+
+test('split multibyte text, CRLF and whitespace reach the verifier unchanged', async () => {
+  const raw = rawPayload();
+  const signature = await Retell.sign(raw, env.RETELL_WEBHOOK_SIGNING_KEY);
+  const bytes = Buffer.from(raw);
+  const split = bytes.indexOf(Buffer.from('😀')) + 1;
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(bytes.subarray(0, split));
+      controller.enqueue(bytes.subarray(split));
+      controller.close();
+    },
+  });
+  const request = new Request('https://gateway.example.test', {
+    method: 'POST',
+    duplex: 'half',
+    body,
+    headers: { 'Content-Type': 'application/json', 'X-Retell-Signature': signature },
+  });
+  const { handler, upstreamCalls } = setup();
+  assert.equal((await handler(request)).status, 200);
+  assert.equal(upstreamCalls().length, 1);
+});
+
+for (const [label, request] of [
+  ['missing signature', () => signedRequest(rawPayload(), { signature: null })],
+  ['malformed signature', () => signedRequest(rawPayload(), { signature: 'invalid' })],
+  ['wrong signing key', async () => signedRequest(rawPayload(), { signature: await Retell.sign(rawPayload(), 'wrong-key') })],
+  ['changed whitespace', () => signedRequest(JSON.stringify(JSON.parse(rawPayload())), { signedBody: rawPayload() })],
+  ['altered signed agent ID', () => signedRequest(rawPayload().replace(agent, 'agent_other'), { signedBody: rawPayload() })],
+  ['expired timestamp', () => {
+    const raw = rawPayload();
+    const timestamp = Date.now() - 360_000;
+    const digest = createHmac('sha256', env.RETELL_WEBHOOK_SIGNING_KEY).update(raw + timestamp).digest('hex');
+    return signedRequest(raw, { signature: `v=${timestamp},d=${digest}` });
+  }],
+  ['future timestamp beyond tolerance', () => {
+    const raw = rawPayload();
+    const timestamp = Date.now() + 360_000;
+    const digest = createHmac('sha256', env.RETELL_WEBHOOK_SIGNING_KEY).update(raw + timestamp).digest('hex');
+    return signedRequest(raw, { signature: `v=${timestamp},d=${digest}` });
+  }],
+  ['unsigned malformed JSON', () => signedRequest('{"secret":', { signature: null })],
+]) {
+  test(label + ' fails before accessing Redis or n8n', async () => {
+    const { handler, calls } = setup();
+    const response = await handler(await request());
+    assert.equal(response.status, 401);
+    assert.deepEqual(await response.json(), { error: 'Unauthorized.' });
+    assert.equal(calls.length, 0);
+  });
+}
+
+test('signed malformed JSON receives a generic 400', async () => {
+  const { handler, calls } = setup();
+  const response = await handler(await signedRequest('{"synthetic-secret":'));
+  assert.equal(response.status, 400);
+  assert.deepEqual(await response.json(), { error: 'Invalid request.' });
+  assert.equal(calls.length, 0);
+});
+
+test('signed invalid UTF-8 cannot reach the verifier as replacement characters', async () => {
+  const request = await signedRequest(Uint8Array.of(0xff), { signedBody: '�' });
+  const { handler, calls } = setup();
+  assert.equal((await handler(request)).status, 400);
+  assert.equal(calls.length, 0);
+});
+
+test('signed unsupported operation preserves the structured rejection', async () => {
+  const { handler, calls } = setup();
+  const response = await handler(await signedRequest(rawPayload('SyntheticOtherOperation')));
+  assert.equal(response.status, 200);
+  const body = await response.json();
+  assert.equal(body.status, 'unsupported_operation');
+  assert.equal(body.retryable, false);
+  assert.doesNotMatch(JSON.stringify(body), /SyntheticOtherOperation/);
+  assert.equal(calls.length, 0);
+});
+
+test('missing or invalid nested arguments and agent ID are rejected', async () => {
+  const { handler, calls } = setup();
+  for (const changes of [
+    { args: undefined }, { args: [] }, { args: { customer_name: 'Test' } },
+    { call: { agent_id: 'agent with spaces' } }, { name: 123 },
+  ]) {
+    const raw = JSON.stringify({ ...JSON.parse(rawPayload()), ...changes });
+    assert.equal((await handler(await signedRequest(raw))).status, 400);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test('only POST JSON is accepted', async () => {
+  const { handler, calls } = setup();
+  const response = await handler(new Request('https://gateway.example.test'));
+  assert.equal(response.status, 405);
+  assert.equal(response.headers.get('allow'), 'POST');
+  const wrongType = new Request('https://gateway.example.test', { method: 'POST', body: 'untyped' });
+  assert.equal((await handler(wrongType)).status, 415);
+  assert.equal(calls.length, 0);
+});
+
+test('streamed bodies exceeding the byte limit are rejected even without Content-Length', async () => {
+  const { handler, calls } = setup();
+  const response = await handler(await signedRequest(' '.repeat(2 * 1024 * 1024 + 1)));
+  assert.equal(response.status, 413);
+  assert.equal(calls.length, 0);
+});
+
+test('concurrent duplicate delivery and equivalent signature spelling only forward one request', async () => {
+  const raw = rawPayload();
+  const signature = await Retell.sign(raw, env.RETELL_WEBHOOK_SIGNING_KEY);
+  const alternate = signature.replace(/d=(.*)$/, (_, digest) => 'd=' + digest.toUpperCase());
+  const { handler, upstreamCalls } = setup();
+  const requests = await Promise.all([signature, alternate].map(value => signedRequest(raw, { signature: value })));
+  const responses = await Promise.all(requests.map(handler));
+  const outcomes = await Promise.all(responses.map(response => response.json()));
+  assert.deepEqual(outcomes.map(outcome => outcome.status).sort(), ['booked', 'outcome_unknown']);
+  assert.equal(upstreamCalls().length, 1);
+});
+
+for (const [label, redis] of [
+  ['network failure', () => { throw new Error('synthetic-private-error'); }],
+  ['HTTP failure', () => Response.json({ error: 'synthetic-private-error' }, { status: 503 })],
+  ['unexpected Redis reply', () => Response.json({ result: 1 })],
+  ['malformed Redis reply', () => new Response('{', { headers: { 'Content-Type': 'application/json' } })],
+]) {
+  test(label + ' fails closed', async () => {
+    const { handler, upstreamCalls, logs } = setup({ redis });
+    const response = await handler(await signedRequest());
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), { error: 'Appointment service unavailable.' });
+    assert.equal(upstreamCalls().length, 0);
+    assert.doesNotMatch(JSON.stringify(logs), /synthetic-private-error/);
+  });
+}
+
+test('invalid server destination fails closed before network activity', async () => {
+  const { handler, calls } = setup({ configuration: { ...env, ATLAS_N8N_APPOINTMENTS_URL: 'http://example.test' } });
+  assert.equal((await handler(await signedRequest())).status, 503);
+  assert.equal(calls.length, 0);
+});
+
+for (const [label, upstream] of [
+  ['n8n network failure', () => { throw new Error('synthetic-private-error'); }],
+  ['n8n HTTP error', () => Response.json({ error: 'synthetic-private-error' }, { status: 500 })],
+  ['n8n unexpected JSON', () => Response.json({ result: 'synthetic-private-error', details: 'private' })],
+  ['n8n timeout', async ({ signal }) => setTimeout(1_000, undefined, { signal })],
+  ['n8n response body timeout', () => new Response(new ReadableStream(), { headers: { 'Content-Type': 'application/json' } })],
+]) {
+  test(label + ' reports an uncertain outcome and retains the replay claim', async () => {
+    const { handler, upstreamCalls, logs } = setup({ upstream, deadlineMs: 100 });
+    const raw = rawPayload();
+    const signature = await Retell.sign(raw, env.RETELL_WEBHOOK_SIGNING_KEY);
+    for (let i = 0; i < 2; i++) {
+      const response = await handler(await signedRequest(raw, { signature }));
+      assert.equal(response.status, 200);
+      const result = await response.json();
+      assert.equal(result.status, 'outcome_unknown');
+      assert.equal(result.retryable, false);
+      assert.match(result.result, /Do not automatically retry\. Do not confirm/);
+      assert.doesNotMatch(JSON.stringify(result), /synthetic-private-error/);
+    }
+    assert.equal(upstreamCalls().length, 1);
+    assert.doesNotMatch(JSON.stringify(logs), /synthetic-private-error/);
+  });
+}
+
+test('controlled n8n business rejections pass through', async () => {
+  const rejection = { status: 'appointment_unavailable', success: false, retryable: false, result: 'Unavailable.' };
+  const { handler } = setup({ upstream: () => Response.json(rejection) });
+  assert.deepEqual(await (await handler(await signedRequest())).json(), rejection);
+});
