@@ -9,8 +9,8 @@ const env = {
   RETELL_WEBHOOK_SIGNING_KEY: 'synthetic-signing-key',
   ATLAS_N8N_APPOINTMENTS_URL: 'https://example.test/webhook/appointments',
   ATLAS_N8N_GATEWAY_TOKEN: 'synthetic-gateway-token',
-  UPSTASH_REDIS_REST_URL: 'https://redis.example.test',
-  UPSTASH_REDIS_REST_TOKEN: 'synthetic-redis-token',
+  KV_REST_API_URL: 'https://redis.example.test',
+  KV_REST_API_TOKEN: 'synthetic-redis-token',
 };
 const agent = 'agent_synthetic';
 const appointment = '2027-01-14T11:30:00Z';
@@ -355,3 +355,21 @@ test('an ambiguous Redis acknowledgement never dispatches and a later duplicate 
   assert.equal((await second.json()).status, 'outcome_unknown');
   assert.equal(upstreamCalls().length, 0);
 });
+
+for (const missing of ['KV_REST_API_URL', 'KV_REST_API_TOKEN']) {
+  test('missing ' + missing + ' fails closed even with other integration variables', async () => {
+    const configuration = {
+      ...env,
+      KV_REST_API_READ_ONLY_TOKEN: 'synthetic-read-only-token',
+      KV_URL: 'rediss://redis.example.test:6379',
+      REDIS_URL: 'rediss://redis.example.test:6379',
+    };
+    delete configuration[missing];
+    const { handler, calls, logs } = setup({ configuration });
+    const response = await handler(await signedRequest());
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), { error: 'Appointment service unavailable.' });
+    assert.equal(calls.length, 0);
+    assert.equal(logs[0].stage, 'before_claim');
+  });
+}

@@ -166,9 +166,9 @@ export function createGateway({
     let destination, redisUrl, gatewayToken, redisToken;
     try {
       destination = configuredUrl(env.ATLAS_N8N_APPOINTMENTS_URL);
-      redisUrl = configuredUrl(env.UPSTASH_REDIS_REST_URL, { originOnly: true });
+      redisUrl = configuredUrl(env.KV_REST_API_URL, { originOnly: true });
       gatewayToken = env.ATLAS_N8N_GATEWAY_TOKEN;
-      redisToken = env.UPSTASH_REDIS_REST_TOKEN;
+      redisToken = env.KV_REST_API_TOKEN;
       if (!gatewayToken || !redisToken) throw new Error('Missing service credential');
     } catch {
       return unavailable('configuration_error');

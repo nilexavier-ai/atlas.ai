@@ -22,6 +22,10 @@ For recovery, have authorized staff reconcile the original operation against the
 
 ## Deployment checks
 
+The Vercel Upstash integration supplies `KV_REST_API_URL` and `KV_REST_API_TOKEN`. Use the write-capable REST token for atomic claims. The gateway does not read `KV_REST_API_READ_ONLY_TOKEN`, `KV_URL`, or `REDIS_URL`. Missing REST configuration fails closed before dispatch.
+
+For the isolated Preview, also set `RETELL_WEBHOOK_SIGNING_KEY` to a synthetic signing key, `ATLAS_N8N_APPOINTMENTS_URL` to the HTTPS stub, and `ATLAS_N8N_GATEWAY_TOKEN` to the separate token accepted by that stub. Scope these values to the intended Preview and keep production credentials out of the test.
+
 Before a separately approved deployment, verify the hosted Web Fetch adapter with signed byte-preserving fixtures and verify concurrent claims against the provisioned store. Confirm gateway-only n8n authentication, disabled legacy direct routes, and the Retell timeout and retry settings. Preview tests should stub appointment operations.
 
 References: [Retell custom functions](https://docs.retellai.com/build/single-multi-prompt/custom-function#retries), [Retell signature verification](https://docs.retellai.com/build/single-multi-prompt/custom-function#verify-the-request-is-from-retell), [Vercel Node.js Request body](https://vercel.com/docs/functions/runtimes/node-js#request-body).
