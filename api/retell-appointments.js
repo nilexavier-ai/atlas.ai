@@ -3,7 +3,6 @@ import { performance } from 'node:perf_hooks';
 import Retell from 'retell-sdk';
 import { isAllowedAppointmentResponse } from '../src/retell-appointment-response.js';
 
-const approvedStubPreview = 'https://atlas-preview-stub-r863ers3r-lureli-lashes.vercel.app/api/appointments';
 const maxRequestBytes = 2 * 1024 * 1024;
 const maxResponseBytes = 16 * 1024;
 const replayTtlSeconds = 660;
@@ -172,15 +171,6 @@ export function createGateway({
       redisToken = env.KV_REST_API_TOKEN;
       if (!gatewayToken || !redisToken) throw new Error('Missing service credential');
       upstreamHeaders = new Headers({ 'Content-Type': 'application/json', 'X-Atlas-Gateway-Token': gatewayToken });
-      const bypass = env.ATLAS_STUB_VERCEL_BYPASS_SECRET;
-      if (bypass !== undefined) {
-        if (!bypass || env.VERCEL_ENV !== 'preview' ||
-            (env.VERCEL_TARGET_ENV !== undefined && env.VERCEL_TARGET_ENV !== 'preview') ||
-            env.ATLAS_N8N_APPOINTMENTS_URL !== approvedStubPreview) {
-          throw new Error('Preview bypass configuration rejected');
-        }
-        upstreamHeaders.set('x-vercel-protection-bypass', bypass);
-      }
     } catch {
       return unavailable('configuration_error');
     }

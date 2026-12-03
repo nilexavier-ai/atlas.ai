@@ -254,6 +254,7 @@ for (const [label, upstream] of [
   ['n8n network failure', () => { throw new Error('synthetic-private-error'); }],
   ['n8n HTTP error', () => Response.json({ error: 'synthetic-private-error' }, { status: 500 })],
   ['n8n unexpected JSON', () => Response.json({ result: 'synthetic-private-error', details: 'private' })],
+  ['n8n malformed JSON', () => new Response('{', { headers: { 'Content-Type': 'application/json' } })],
   ['n8n timeout', async ({ signal }) => setTimeout(1_000, undefined, { signal })],
   ['n8n response body timeout', () => new Response(new ReadableStream(), { headers: { 'Content-Type': 'application/json' } })],
 ]) {
@@ -374,53 +375,6 @@ for (const missing of ['KV_REST_API_URL', 'KV_REST_API_TOKEN']) {
   });
 }
 
-const approvedStubPreview = 'https://atlas-preview-stub-r863ers3r-lureli-lashes.vercel.app/api/appointments';
-const syntheticBypass = 'synthetic-preview-only-bypass';
-const protectedPreview = {
-  ...env,
-  VERCEL_ENV: 'preview',
-  VERCEL_TARGET_ENV: 'preview',
-  ATLAS_N8N_APPOINTMENTS_URL: approvedStubPreview,
-  ATLAS_STUB_VERCEL_BYPASS_SECRET: syntheticBypass,
-};
-
-test('Preview forwards the configured bypass only to the exact stub endpoint', async () => {
-  const { handler, calls, logs } = setup({ configuration: protectedPreview });
-  const request = await signedRequest();
-  request.headers.set('x-vercel-protection-bypass', 'synthetic-inbound-bypass');
-  const response = await handler(request);
-  assert.equal(response.status, 200);
-  assert.equal(calls.length, 2);
-  assert.equal(new Headers(calls[0].headers).has('x-vercel-protection-bypass'), false);
-  assert.equal(calls[1].url, approvedStubPreview);
-  assert.equal(calls[1].headers.get('x-vercel-protection-bypass'), syntheticBypass);
-  assert.equal(calls[1].headers.get('x-atlas-gateway-token'), env.ATLAS_N8N_GATEWAY_TOKEN);
-  assert.equal(calls[1].redirect, 'error');
-  assert.doesNotMatch(JSON.stringify(logs), /synthetic-preview-only-bypass|synthetic-inbound-bypass/);
-});
-
-for (const [label, changes] of [
-  ['Production', { VERCEL_ENV: 'production', VERCEL_TARGET_ENV: 'production' }],
-  ['Production target despite Preview runtime label', { VERCEL_TARGET_ENV: 'production' }],
-  ['custom environment', { VERCEL_TARGET_ENV: 'staging' }],
-  ['unknown runtime environment', { VERCEL_ENV: undefined }],
-  ['different deployment hostname', { ATLAS_N8N_APPOINTMENTS_URL: 'https://atlas-preview-stub.vercel.app/api/appointments' }],
-  ['different path on the pinned hostname', { ATLAS_N8N_APPOINTMENTS_URL: approvedStubPreview + '/other' }],
-  ['query string on the pinned destination', { ATLAS_N8N_APPOINTMENTS_URL: approvedStubPreview + '?test=true' }],
-  ['canonicalized path alias', { ATLAS_N8N_APPOINTMENTS_URL: approvedStubPreview.replace('/api/', '/test/../api/') }],
-  ['empty bypass credential', { ATLAS_STUB_VERCEL_BYPASS_SECRET: '' }],
-]) {
-  test('Preview bypass fails closed with ' + label, async () => {
-    const { handler, calls, logs } = setup({ configuration: { ...protectedPreview, ...changes } });
-    const response = await handler(await signedRequest());
-    assert.equal(response.status, 503);
-    assert.deepEqual(await response.json(), { error: 'Appointment service unavailable.' });
-    assert.equal(calls.length, 0);
-    assert.equal(logs[0].stage, 'before_claim');
-    assert.doesNotMatch(JSON.stringify(logs), /synthetic-preview-only-bypass/);
-  });
-}
-
 test('regular dispatch never copies an inbound Vercel bypass header', async () => {
   const { handler, upstreamCalls } = setup({ configuration: { ...env, VERCEL_ENV: 'production' } });
   const request = await signedRequest();
@@ -428,3 +382,25 @@ test('regular dispatch never copies an inbound Vercel bypass header', async () =
   assert.equal((await handler(request)).status, 200);
   assert.equal(upstreamCalls()[0].headers.has('x-vercel-protection-bypass'), false);
 });
+
+
+for (const status of [401, 403, 404, 503]) {
+  test('upstream HTTP ' + status + ' cannot confirm or trigger retry', async () => {
+    const { handler, upstreamCalls, logs } = setup({
+      upstream: () => Response.json({ error: 'synthetic-provider-details' }, { status }),
+    });
+    const raw = rawPayload();
+    const signature = await Retell.sign(raw, env.RETELL_WEBHOOK_SIGNING_KEY);
+    for (let i = 0; i < 2; i++) {
+      const reply = await handler(await signedRequest(raw, { signature }));
+      const body = await reply.json();
+      assert.equal(reply.status, 200);
+      assert.equal(body.status, 'outcome_unknown');
+      assert.equal(body.retryable, false);
+      assert.match(body.result, /Do not automatically retry\. Do not confirm/);
+      assert.doesNotMatch(JSON.stringify(body), /synthetic-provider-details/);
+    }
+    assert.equal(upstreamCalls().length, 1);
+    assert.doesNotMatch(JSON.stringify(logs), /synthetic-provider-details/);
+  });
+}

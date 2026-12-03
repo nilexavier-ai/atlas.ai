@@ -1,7 +1,0 @@
-{
-  "framework": null,
-  "git": { "deploymentEnabled": false },
-  "functions": {
-    "api/appointments.js": { "maxDuration": 35 }
-  }
-}
