@@ -3,6 +3,7 @@ import { performance } from 'node:perf_hooks';
 import Retell from 'retell-sdk';
 import { isAllowedAppointmentResponse } from '../src/retell-appointment-response.js';
 
+const approvedStubPreview = 'https://atlas-preview-stub-r863ers3r-lureli-lashes.vercel.app/api/appointments';
 const maxRequestBytes = 2 * 1024 * 1024;
 const maxResponseBytes = 16 * 1024;
 const replayTtlSeconds = 660;
@@ -163,13 +164,23 @@ export function createGateway({
     const payload = forwardedPayload(body);
     if (!payload) return send('invalid_arguments', 400, { error: 'Invalid request.' });
 
-    let destination, redisUrl, gatewayToken, redisToken;
+    let destination, redisUrl, redisToken, upstreamHeaders;
     try {
       destination = configuredUrl(env.ATLAS_N8N_APPOINTMENTS_URL);
       redisUrl = configuredUrl(env.KV_REST_API_URL, { originOnly: true });
-      gatewayToken = env.ATLAS_N8N_GATEWAY_TOKEN;
+      const gatewayToken = env.ATLAS_N8N_GATEWAY_TOKEN;
       redisToken = env.KV_REST_API_TOKEN;
       if (!gatewayToken || !redisToken) throw new Error('Missing service credential');
+      upstreamHeaders = new Headers({ 'Content-Type': 'application/json', 'X-Atlas-Gateway-Token': gatewayToken });
+      const bypass = env.ATLAS_STUB_VERCEL_BYPASS_SECRET;
+      if (bypass !== undefined) {
+        if (!bypass || env.VERCEL_ENV !== 'preview' ||
+            (env.VERCEL_TARGET_ENV !== undefined && env.VERCEL_TARGET_ENV !== 'preview') ||
+            env.ATLAS_N8N_APPOINTMENTS_URL !== approvedStubPreview) {
+          throw new Error('Preview bypass configuration rejected');
+        }
+        upstreamHeaders.set('x-vercel-protection-bypass', bypass);
+      }
     } catch {
       return unavailable('configuration_error');
     }
@@ -200,7 +211,7 @@ export function createGateway({
       const downstream = await fetcher(destination, {
         method: 'POST',
         redirect: 'error',
-        headers: { 'Content-Type': 'application/json', 'X-Atlas-Gateway-Token': gatewayToken },
+        headers: upstreamHeaders,
         body: JSON.stringify(payload),
         signal: deadline,
       });

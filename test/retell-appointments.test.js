@@ -77,11 +77,11 @@ function setup({ upstream, redis, deadlineMs, configuration = env } = {}) {
         claims.add(key);
         return Response.json({ result: 'OK' });
       }
-      assert.equal(String(url), env.ATLAS_N8N_APPOINTMENTS_URL);
+      assert.equal(String(url), configuration.ATLAS_N8N_APPOINTMENTS_URL);
       return upstream ? upstream(options) : Response.json(cases.BookAppointment.response);
     },
   });
-  return { handler, calls, logs, upstreamCalls: () => calls.filter(call => call.url === env.ATLAS_N8N_APPOINTMENTS_URL) };
+  return { handler, calls, logs, upstreamCalls: () => calls.filter(call => call.url === configuration.ATLAS_N8N_APPOINTMENTS_URL) };
 }
 
 test('Vercel entry point exports a Web Fetch handler', () => {
@@ -97,8 +97,8 @@ for (const [operation, fixture] of Object.entries(cases)) {
     assert.equal(response.headers.get('cache-control'), 'no-store');
     assert.equal(calls.length, 2);
     assert.equal(calls[1].redirect, 'error');
-    assert.deepEqual(calls[1].headers, {
-      'Content-Type': 'application/json', 'X-Atlas-Gateway-Token': env.ATLAS_N8N_GATEWAY_TOKEN,
+    assert.deepEqual(Object.fromEntries(calls[1].headers), {
+      'content-type': 'application/json', 'x-atlas-gateway-token': env.ATLAS_N8N_GATEWAY_TOKEN,
     });
     assert.deepEqual(JSON.parse(calls[1].body), { name: operation, call: { agent_id: agent }, args: fixture.args });
     assert.deepEqual(Object.keys(logs[0]).sort(), ['duration_ms', 'event', 'outcome', 'request_id', 'stage']);
@@ -373,3 +373,58 @@ for (const missing of ['KV_REST_API_URL', 'KV_REST_API_TOKEN']) {
     assert.equal(logs[0].stage, 'before_claim');
   });
 }
+
+const approvedStubPreview = 'https://atlas-preview-stub-r863ers3r-lureli-lashes.vercel.app/api/appointments';
+const syntheticBypass = 'synthetic-preview-only-bypass';
+const protectedPreview = {
+  ...env,
+  VERCEL_ENV: 'preview',
+  VERCEL_TARGET_ENV: 'preview',
+  ATLAS_N8N_APPOINTMENTS_URL: approvedStubPreview,
+  ATLAS_STUB_VERCEL_BYPASS_SECRET: syntheticBypass,
+};
+
+test('Preview forwards the configured bypass only to the exact stub endpoint', async () => {
+  const { handler, calls, logs } = setup({ configuration: protectedPreview });
+  const request = await signedRequest();
+  request.headers.set('x-vercel-protection-bypass', 'synthetic-inbound-bypass');
+  const response = await handler(request);
+  assert.equal(response.status, 200);
+  assert.equal(calls.length, 2);
+  assert.equal(new Headers(calls[0].headers).has('x-vercel-protection-bypass'), false);
+  assert.equal(calls[1].url, approvedStubPreview);
+  assert.equal(calls[1].headers.get('x-vercel-protection-bypass'), syntheticBypass);
+  assert.equal(calls[1].headers.get('x-atlas-gateway-token'), env.ATLAS_N8N_GATEWAY_TOKEN);
+  assert.equal(calls[1].redirect, 'error');
+  assert.doesNotMatch(JSON.stringify(logs), /synthetic-preview-only-bypass|synthetic-inbound-bypass/);
+});
+
+for (const [label, changes] of [
+  ['Production', { VERCEL_ENV: 'production', VERCEL_TARGET_ENV: 'production' }],
+  ['Production target despite Preview runtime label', { VERCEL_TARGET_ENV: 'production' }],
+  ['custom environment', { VERCEL_TARGET_ENV: 'staging' }],
+  ['unknown runtime environment', { VERCEL_ENV: undefined }],
+  ['different deployment hostname', { ATLAS_N8N_APPOINTMENTS_URL: 'https://atlas-preview-stub.vercel.app/api/appointments' }],
+  ['different path on the pinned hostname', { ATLAS_N8N_APPOINTMENTS_URL: approvedStubPreview + '/other' }],
+  ['query string on the pinned destination', { ATLAS_N8N_APPOINTMENTS_URL: approvedStubPreview + '?test=true' }],
+  ['canonicalized path alias', { ATLAS_N8N_APPOINTMENTS_URL: approvedStubPreview.replace('/api/', '/test/../api/') }],
+  ['empty bypass credential', { ATLAS_STUB_VERCEL_BYPASS_SECRET: '' }],
+]) {
+  test('Preview bypass fails closed with ' + label, async () => {
+    const { handler, calls, logs } = setup({ configuration: { ...protectedPreview, ...changes } });
+    const response = await handler(await signedRequest());
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), { error: 'Appointment service unavailable.' });
+    assert.equal(calls.length, 0);
+    assert.equal(logs[0].stage, 'before_claim');
+    assert.doesNotMatch(JSON.stringify(logs), /synthetic-preview-only-bypass/);
+  });
+}
+
+test('regular dispatch never copies an inbound Vercel bypass header', async () => {
+  const { handler, upstreamCalls } = setup({ configuration: { ...env, VERCEL_ENV: 'production' } });
+  const request = await signedRequest();
+  request.headers.set('x-vercel-protection-bypass', 'synthetic-inbound-bypass');
+  assert.equal((await handler(request)).status, 200);
+  assert.equal(upstreamCalls()[0].headers.has('x-vercel-protection-bypass'), false);
+});
