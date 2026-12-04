@@ -2,16 +2,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import Retell from 'retell-sdk';
 import { isAllowedAppointmentResponse } from '../src/retell-appointment-response.js';
+import { forwardIntent, supportsIntentFunction } from '../src/retell-appointment-intent.js';
 
 const maxRequestBytes = 2 * 1024 * 1024;
 const maxResponseBytes = 16 * 1024;
 const replayTtlSeconds = 660;
 const signatureFormat = /^v=(\d+),d=([a-fA-F0-9]{64})$/;
-const operationFields = new Map([
-  ['BookAppointment', ['customer_name', 'phone_number', 'location', 'postcode', 'job_type', 'issue_details', 'appointment_time']],
-  ['RescheduleAppointment', ['customer_name', 'phone_number', 'current_appointment_time', 'new_appointment_time']],
-  ['CancelAppointment', ['customer_name', 'phone_number', 'current_appointment_time']],
-]);
 const uncertainty = {
   status: 'outcome_unknown',
   success: false,
@@ -64,21 +60,6 @@ function configuredUrl(value, { originOnly = false } = {}) {
     throw new Error('Invalid service URL');
   }
   return url;
-}
-
-function forwardedPayload(body) {
-  const agentId = body?.call?.agent_id;
-  const fields = operationFields.get(body?.name);
-  if (!fields || typeof agentId !== 'string' || !/^[A-Za-z0-9_-]+$/.test(agentId) ||
-      agentId !== agentId.trim() || !body.args || typeof body.args !== 'object' || Array.isArray(body.args)) {
-    return null;
-  }
-  const args = {};
-  for (const field of fields) {
-    if (typeof body.args[field] !== 'string' || !body.args[field].trim()) return null;
-    args[field] = body.args[field];
-  }
-  return { name: body.name, call: { agent_id: agentId }, args };
 }
 
 async function claimDelivery(fetcher, url, token, key, signal) {
@@ -152,7 +133,7 @@ export function createGateway({
     if (typeof body?.name !== 'string' || !body.name.trim()) {
       return send('invalid_operation', 400, { error: 'Invalid request.' });
     }
-    if (!operationFields.has(body.name)) {
+    if (!supportsIntentFunction(body.name)) {
       return send('operation_rejected', 200, {
         status: 'unsupported_operation',
         success: false,
@@ -160,7 +141,11 @@ export function createGateway({
         result: 'The requested operation is not supported. No appointment has been changed. Do not retry this operation.',
       });
     }
-    const payload = forwardedPayload(body);
+    const intentKey = env.ATLAS_INTENT_HMAC_KEY;
+    if (typeof intentKey !== 'string' || !/^[a-f0-9]{64}$/i.test(intentKey)) {
+      return unavailable('configuration_error');
+    }
+    const payload = forwardIntent(body, intentKey);
     if (!payload) return send('invalid_arguments', 400, { error: 'Invalid request.' });
 
     let destination, redisUrl, redisToken, upstreamHeaders;

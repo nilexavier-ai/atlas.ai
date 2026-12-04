@@ -6,6 +6,7 @@ import Retell from 'retell-sdk';
 import endpoint, { createGateway } from '../api/retell-appointments.js';
 
 const env = {
+  ATLAS_INTENT_HMAC_KEY: 'a'.repeat(64),
   RETELL_WEBHOOK_SIGNING_KEY: 'synthetic-signing-key',
   ATLAS_N8N_APPOINTMENTS_URL: 'https://example.test/webhook/appointments',
   ATLAS_N8N_GATEWAY_TOKEN: 'synthetic-gateway-token',
@@ -13,12 +14,13 @@ const env = {
   KV_REST_API_TOKEN: 'synthetic-redis-token',
 };
 const agent = 'agent_synthetic';
+const intentId = '123e4567-e89b-42d3-a456-426614174000';
 const appointment = '2027-01-14T11:30:00Z';
 const common = { customer_name: 'Test Élodie 😀', phone_number: '+44 7700 900123' };
 const cases = {
   BookAppointment: {
     args: { ...common, location: 'Test address', postcode: 'AB1 2CD', job_type: 'Test job', issue_details: 'Test issue', appointment_time: appointment },
-    response: { status: 'booked', booked: true, event_id: 'fake-event', appointment_start: appointment, appointment_end: '2027-01-14T12:30:00Z', result: 'The appointment has been booked successfully. Confirm the appointment date and time with the customer. Do not call BookAppointment again for this confirmed booking.' },
+    response: { status: 'booked', booked: true, appointment_start: appointment, appointment_end: '2027-01-14T12:30:00Z', result: 'The appointment has been booked successfully. Confirm the appointment date and time with the customer. Do not call BookAppointment again for this confirmed booking.' },
   },
   RescheduleAppointment: {
     args: { ...common, current_appointment_time: appointment, new_appointment_time: '2027-01-15T11:30:00Z' },
@@ -33,8 +35,8 @@ const cases = {
 function rawPayload(name = 'BookAppointment') {
   return JSON.stringify({
     name,
-    call: { agent_id: agent, transcript: 'synthetic-transcript', access_token: 'synthetic-call-token' },
-    args: { ...(cases[name]?.args ?? {}), extra: 'synthetic-extra' },
+    call: { agent_id: agent, call_id: 'call_synthetic', transcript: 'synthetic-transcript', access_token: 'synthetic-call-token' },
+    args: { ...(cases[name]?.args ?? {}), intent_id: intentId, confirmed: true, extra: 'synthetic-extra' },
   }, null, 2) + '\r\n';
 }
 
@@ -100,7 +102,16 @@ for (const [operation, fixture] of Object.entries(cases)) {
     assert.deepEqual(Object.fromEntries(calls[1].headers), {
       'content-type': 'application/json', 'x-atlas-gateway-token': env.ATLAS_N8N_GATEWAY_TOKEN,
     });
-    assert.deepEqual(JSON.parse(calls[1].body), { name: operation, call: { agent_id: agent }, args: fixture.args });
+    const sent = JSON.parse(calls[1].body);
+    assert.equal(sent.name, operation);
+    assert.equal(sent.call.agent_id, agent);
+    assert.match(sent.call.call_tag, /^[a-f0-9]{64}$/);
+    assert.match(sent.request_tag, /^[a-f0-9]{64}$/);
+    assert.deepEqual(sent.args, {
+      ...Object.fromEntries(Object.entries(fixture.args).map(([field, val]) =>
+        [field, field.endsWith('_time') ? new Date(val).toISOString() : val])),
+      intent_id: intentId, confirmed: true,
+    });
     assert.deepEqual(Object.keys(logs[0]).sort(), ['duration_ms', 'event', 'outcome', 'request_id', 'stage']);
     assert.equal(logs[0].outcome, 'complete');
     assert.equal(logs[0].stage, 'dispatched_confirmed');
@@ -404,3 +415,48 @@ for (const status of [401, 403, 404, 503]) {
     assert.doesNotMatch(JSON.stringify(logs), /synthetic-provider-details/);
   });
 }
+
+test('the same canonical proposal binds prepare and mutation; changed fields get a new tag', async () => {
+  const prepared = { status: 'prepared', intent_id: intentId };
+  const { handler, calls } = setup({ upstream: async () => Response.json(prepared) });
+  const payload = JSON.parse(rawPayload());
+  const prepare = {
+    ...payload, name: 'PrepareAppointmentIntent',
+    args: { ...payload.args, operation: 'BookAppointment', appointment_time: '2027-01-14T12:30:00+01:00' },
+  };
+  assert.deepEqual(await (await handler(await signedRequest(JSON.stringify(prepare)))).json(), prepared);
+  await handler(await signedRequest(JSON.stringify(payload)));
+  const changed = { ...payload, args: { ...payload.args, issue_details: 'Different issue' } };
+  await handler(await signedRequest(JSON.stringify(changed)));
+  const other = { ...payload, call: { ...payload.call, call_id: 'call_other' } };
+  await handler(await signedRequest(JSON.stringify(other)));
+  const sent = calls.filter(call => call.url.includes('example.test/webhook')).map(call => JSON.parse(call.body));
+  assert.equal(sent.length, 4);
+  assert.equal(sent[0].request_tag, sent[1].request_tag);
+  assert.notEqual(sent[1].request_tag, sent[2].request_tag);
+  assert.equal(sent[1].request_tag, sent[3].request_tag);
+  assert.equal(sent[0].call.call_tag, sent[1].call.call_tag);
+  assert.notEqual(sent[1].call.call_tag, sent[3].call.call_tag);
+  assert.equal(Object.hasOwn(sent[1].call, 'call_id'), false);
+});
+
+test('decline forwards only the exact intent and accepts only a fixed acknowledgement', async () => {
+  const { handler, calls } = setup({ upstream: async () => Response.json({ status: 'declined' }) });
+  const payload = JSON.parse(rawPayload());
+  payload.name = 'DeclineAppointmentIntent';
+  const response = await handler(await signedRequest(JSON.stringify(payload)));
+  assert.deepEqual(await response.json(), { status: 'declined' });
+  const sent = JSON.parse(calls.at(-1).body);
+  assert.deepEqual(sent.args, { intent_id: intentId });
+  assert.equal(Object.hasOwn(sent, 'request_tag'), false);
+});
+
+test('an unauthenticated call identity or absent explicit confirmation cannot reach downstream', async () => {
+  const { handler, calls } = setup();
+  const payload = JSON.parse(rawPayload());
+  for (const changes of [{ call: { agent_id: agent } }, { args: { ...payload.args, confirmed: 'true' } },
+    { args: { ...payload.args, intent_id: 'invalid' } }]) {
+    assert.equal((await handler(await signedRequest(JSON.stringify({ ...payload, ...changes })))).status, 400);
+  }
+  assert.equal(calls.length, 0);
+});

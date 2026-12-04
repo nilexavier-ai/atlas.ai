@@ -1,7 +1,9 @@
+import { declineName, intentIdPattern, prepareName } from './retell-appointment-intent.js';
+
 const bookedMessage = 'The appointment has been booked successfully. Confirm the appointment date and time with the customer. Do not call BookAppointment again for this confirmed booking.';
 const invalidMessage = 'A required request field is missing or invalid. No appointment has been changed. Correct the field before trying again.';
 const invalidFields = new Set([
-  'body', 'name', 'call.agent_id', 'args', 'customer_name', 'phone_number',
+  'body', 'name', 'call.agent_id', 'call.call_tag', 'request_tag', 'intent_id', 'confirmed', 'args', 'customer_name', 'phone_number',
   'location', 'postcode', 'job_type', 'issue_details',
   'appointment_time', 'current_appointment_time', 'new_appointment_time',
 ]);
@@ -126,9 +128,28 @@ function validAvailability(value) {
     offeredLabels.every((label, index) => label === slotLabels[index]);
 }
 
+const intentResults = new Map([
+  ['outcome_unknown', 'The appointment outcome is unknown. Do not automatically retry. Do not confirm the appointment or any change to it.'],
+  ['intent_rejected', 'The appointment request is no longer valid. No appointment has been changed by this request.'],
+  ['already_confirmed', 'This appointment request was already confirmed. Do not perform it again.'],
+  ['appointment_superseded', 'The appointment has since changed. Do not repeat or confirm the earlier request.'],
+  ['operation_failed', 'The appointment operation failed. Ask before preparing a new request.'],
+]);
+
 export function isAllowedAppointmentResponse(value, operation) {
-  if (!value || typeof value !== 'object' || Array.isArray(value) ||
-      typeof value.result !== 'string' || !/^[ -~]+$/.test(value.result) ||
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  if (operation === prepareName && value.status === 'prepared') {
+    return exactKeys(value, ['status', 'intent_id']) &&
+      typeof value.intent_id === 'string' && intentIdPattern.test(value.intent_id);
+  }
+  if (operation === declineName && value.status === 'declined') return exactKeys(value, ['status']);
+  if (intentResults.has(value.status)) {
+    return (['intent_rejected', 'outcome_unknown'].includes(value.status) || (operation !== prepareName && operation !== declineName)) &&
+      exactKeys(value, ['status', 'success', 'retryable', 'result']) &&
+      value.success === (value.status === 'already_confirmed') && value.retryable === false &&
+      value.result === intentResults.get(value.status);
+  }
+  if (typeof value.result !== 'string' || !/^[ -~]+$/.test(value.result) ||
       value.result !== value.result.trim()) return false;
 
   const rejection = sharedRejections.get(value.status);
@@ -144,9 +165,8 @@ export function isAllowedAppointmentResponse(value, operation) {
   }
 
   if (operation === 'BookAppointment' && value.status === 'booked') {
-    return exactKeys(value, ['status', 'booked', 'event_id', 'appointment_start', 'appointment_end', 'result']) &&
-      value.booked === true && typeof value.event_id === 'string' &&
-      /^[A-Za-z0-9_-]{1,1024}$/.test(value.event_id) && value.event_id === value.event_id.trim() &&
+    return exactKeys(value, ['status', 'booked', 'appointment_start', 'appointment_end', 'result']) &&
+      value.booked === true &&
       validInstant(value.appointment_start) && validInstant(value.appointment_end) &&
       Date.parse(value.appointment_end) > Date.parse(value.appointment_start) && value.result === bookedMessage;
   }

@@ -7,7 +7,7 @@ const move = 'RescheduleAppointment';
 const cancel = 'CancelAppointment';
 const operations = [book, move, cancel];
 const booked = {
-  status: 'booked', booked: true, event_id: 'abc123',
+  status: 'booked', booked: true,
   appointment_start: '2027-01-14T09:00:00.000+00:00', appointment_end: '2027-01-14T10:00:00.000+00:00',
   result: 'The appointment has been booked successfully. Confirm the appointment date and time with the customer. Do not call BookAppointment again for this confirmed booking.',
 };
