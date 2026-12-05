@@ -132,3 +132,41 @@ test('generated no-availability dates and booking notice dates must be real and 
     result: 'This business requires at least 1.5 hours of booking notice. The earliest permitted time is Tuesday 04 January 2027 09:15, subject to business hours and availability.' + bookingSuffix,
   }, book), false);
 });
+
+test('preparation accepts only operation-appropriate conflicts and matching guidance', () => {
+  const prep = 'PrepareAppointmentIntent';
+  const match = { result: 'No matching appointment was found. Ask the customer to confirm their name, phone number and current appointment time, then try again.' };
+  assert.equal(isAllowedAppointmentResponse(alternatives, prep, { operation: book }), true);
+  assert.equal(isAllowedAppointmentResponse(noAvailability, prep, { operation: move }), false);
+  assert.equal(isAllowedAppointmentResponse(match, prep, { operation: move }), true);
+  assert.equal(isAllowedAppointmentResponse(match, prep, { operation: cancel }), false);
+  assert.equal(isAllowedAppointmentResponse({ result: 'The appointment has been rescheduled successfully.' }, prep, { operation: move }), false);
+  assert.equal(isAllowedAppointmentResponse(booked, prep, { operation: book }), false);
+});
+
+test('prepared and confirmed local times must match both the proposal instant and tenant zone', () => {
+  const intent_id = 'cce56411-175c-41ab-8491-2684013ef222';
+  const local = { appointment_start: '2027-01-14T20:00:00+09:00', appointment_end: '2027-01-14T21:00:00+09:00', timezone: 'Asia/Tokyo' };
+  const args = { operation: move, new_appointment_time: '2027-01-14T11:00:00Z' };
+  const prep = { status: 'prepared', intent_id, ...local };
+  assert.equal(isAllowedAppointmentResponse(prep, 'PrepareAppointmentIntent', args), true);
+  assert.equal(isAllowedAppointmentResponse({ ...prep, timezone: 'Europe/London' }, 'PrepareAppointmentIntent', args), false);
+  assert.equal(isAllowedAppointmentResponse(prep, 'PrepareAppointmentIntent', { ...args, new_appointment_time: '2027-01-14T20:00:00Z' }), false);
+  const moved = { status: 'rescheduled', ...local, result: 'The appointment has been rescheduled successfully.' };
+  assert.equal(isAllowedAppointmentResponse(moved, move, args), true);
+  assert.equal(isAllowedAppointmentResponse({ ...moved, event_id: 'provider-private' }, move, args), false);
+  const cancellation = { status: 'prepared', intent_id, appointment_start: local.appointment_start, timezone: local.timezone };
+  assert.equal(isAllowedAppointmentResponse(cancellation, 'PrepareAppointmentIntent', { operation: cancel, current_appointment_time: args.new_appointment_time }), true);
+  assert.equal(isAllowedAppointmentResponse({ ...cancellation, appointment_end: local.appointment_end }, 'PrepareAppointmentIntent', { operation: cancel }), false);
+});
+
+test('repeated local alternative labels require the correct explicit offset for both occurrences', () => {
+  const value = {
+    status: 'alternatives_available', booked: false,
+    available_times: ['2027-10-31T01:30:00+01:00', '2027-10-31T01:30:00+00:00'],
+    result: 'The requested appointment is unavailable. No appointment has been booked. On Sunday 31 October 2027, offer these available times first: 1:30 AM (UTC+01:00) or 1:30 AM (UTC+00:00). There are no further available times on this date. Only offer the supplied times. Do not invent availability. Obtain customer confirmation before calling BookAppointment again.',
+  };
+  assert.equal(isAllowedAppointmentResponse(value, book), true);
+  assert.equal(isAllowedAppointmentResponse({ ...value, result: value.result.replace(' (UTC+00:00)', '') }, book), false);
+  assert.equal(isAllowedAppointmentResponse({ ...value, result: value.result.replace('UTC+00:00', 'UTC+02:00') }, book), false);
+});
