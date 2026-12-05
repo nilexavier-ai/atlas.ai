@@ -50,3 +50,12 @@ check that the latest preparation output supersedes it. Then repeat through
 the actual protected gateway and test listener. A Retell playground session
 and text simulation can share the same provider call ID. Record that as a
 test-surface limitation if distinct identities are unavailable.
+
+## Customer wording and local time
+
+- Use the tenant's local timezone to interpret dates. Ask for clarification when the local clock time does not exist or occurs twice. Read back the date and time from a prepared response, with an offset or zone when needed to distinguish two occurrences. Keep the original proposal fields for the mutation. If the read-back differs from what the customer wanted, make a new proposal and obtain fresh confirmation.
+- A prepared intent is not a reservation. Availability may change and is checked again before a provider write. On a conflict, offer only returned alternatives or ask for another date or time when none are offered. A chosen alternative is a new proposal requiring fresh preparation and explicit confirmation.
+- A no-match result is an invitation to check the supplied full name, phone number and original local appointment date and time. Never infer that a booking exists, reveal an ownership decision, or reuse a prior intent. One corrected request may be prepared after the customer provides new details.
+- Confirm a booking only on `booked`, a move only on the reschedule success result, and a cancellation only on the explicit cancellation success result. For booking and rescheduling, say the returned local appointment date and start time. A decline closes the proposal without an appointment confirmation.
+- For `already_confirmed`, acknowledge that the earlier request was already processed and avoid asserting any new or current appointment details. For `appointment_superseded`, do not confirm the earlier result. For an expired, declined, or otherwise invalid intent, explain that the request is no longer valid. A new request and explicit confirmation are required.
+- On `outcome_unknown`, a timeout, or a failed acknowledgement, explain that you cannot verify whether the change went through. Do not confirm, retry, promise an outcome, or issue another tool call automatically. Do not treat `operation_failed` as successful.
