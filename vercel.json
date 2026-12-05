@@ -1,6 +1,12 @@
 {
   "cleanUrls": true,
   "trailingSlash": false,
+  "functions": {
+    "api/retell-appointments.js": { "maxDuration": 35 }
+  },
+  "git": {
+    "deploymentEnabled": { "feature/retell-verification-gateway": false }
+  },
   "rewrites": [
     { "source": "/how-it-works", "destination": "/how-it-works/index.html" },
     { "source": "/features", "destination": "/features/index.html" },
