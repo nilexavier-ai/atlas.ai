@@ -460,3 +460,15 @@ test('an unauthenticated call identity or absent explicit confirmation cannot re
   }
   assert.equal(calls.length, 0);
 });
+
+test('signed preparation forwards a booking conflict instead of reporting an unknown mutation outcome', async () => {
+  const conflict = {
+    status: 'no_availability', booked: false, available_times: [],
+    result: 'There are no available appointments on Thursday 14 January 2027. No appointment has been booked. Ask the customer to choose another date. Do not invent available times.',
+  };
+  const { handler } = setup({ upstream: () => Response.json(conflict) });
+  const payload = JSON.parse(rawPayload());
+  payload.name = 'PrepareAppointmentIntent';
+  payload.args.operation = 'BookAppointment';
+  assert.deepEqual(await (await handler(await signedRequest(JSON.stringify(payload)))).json(), conflict);
+});
