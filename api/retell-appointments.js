@@ -194,7 +194,7 @@ export function createGateway({
         return send('upstream_response_rejected', 200, uncertainty);
       }
       const result = JSON.parse(await readBody(downstream, maxResponseBytes, deadline));
-      if (!isAllowedAppointmentResponse(result, payload.name)) {
+      if (!isAllowedAppointmentResponse(result, payload.name, payload.args)) {
         return send('upstream_response_rejected', 200, uncertainty);
       }
       stage = 'dispatched_confirmed';
