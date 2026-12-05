@@ -1,5 +1,6 @@
 import { declineName, intentIdPattern, prepareName } from './retell-appointment-intent.js';
 
+const rescheduledMessage = 'The appointment has been rescheduled successfully.';
 const bookedMessage = 'The appointment has been booked successfully. Confirm the appointment date and time with the customer. Do not call BookAppointment again for this confirmed booking.';
 const invalidMessage = 'A required request field is missing or invalid. No appointment has been changed. Correct the field before trying again.';
 const invalidFields = new Set([
@@ -14,7 +15,7 @@ const sharedRejections = new Map([
   ['temporarily_busy', [true, 'The appointment system is temporarily busy. This request has not changed any appointments. Apologise to the customer and ask whether they would like to try again shortly. Do not confirm an appointment or automatically retry.']],
 ]);
 const rescheduleMessages = new Set([
-  'The appointment has been rescheduled successfully.',
+  rescheduledMessage,
   'No matching appointment was found. Ask the customer to confirm their name, phone number and current appointment time, then try again.',
   'The requested appointment time is unavailable. The original appointment has not been changed. Ask the customer to choose another date or time.',
 ]);
@@ -33,7 +34,7 @@ const dateLabel = '(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday) 
 const clock = '(?:[01][0-9]|2[0-3]):[0-5][0-9]';
 const hoursClock = clock + '(?::[0-5][0-9](?:[.,][0-9]{1,6})?)?';
 const notice = '(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:e[+-]?[0-9]+)?';
-const speechTime = '(?:[1-9]|1[0-2])(?::[0-5][0-9])? (?:AM|PM)';
+const speechTime = '(?:[1-9]|1[0-2])(?::[0-5][0-9])? (?:AM|PM)(?: \\(UTC[+-](?:[01][0-9]|2[0-3]):[0-5][0-9]\\))?';
 const speechList = speechTime + '(?:(?:, ' + speechTime + ')* or ' + speechTime + ')?';
 const alternativesPattern = new RegExp(
   '^The requested appointment is unavailable\\. No appointment has been booked\\. On (' + dateLabel +
@@ -102,6 +103,27 @@ function slotLabel(instant) {
   return (hour % 12 || 12) + (minute ? ':' + String(minute).padStart(2, '0') : '') + (hour < 12 ? ' AM' : ' PM');
 }
 
+function instantOffset(instant) {
+  return instant.endsWith('Z') ? '+00:00' : instant.slice(-6);
+}
+
+function validLocalInstant(instant, zone) {
+  if (!validInstant(instant) || typeof zone !== 'string' || !/^[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+)*$/.test(zone) || zone.length > 80) return false;
+  try {
+    const offset = new Intl.DateTimeFormat('en-GB', { timeZone: zone, timeZoneName: 'longOffset' })
+      .formatToParts(new Date(instant)).find(part => part.type === 'timeZoneName')?.value;
+    return offset === 'GMT' + instantOffset(instant) || (offset === 'GMT' && instantOffset(instant) === '+00:00');
+  } catch {
+    return false;
+  }
+}
+
+function validLocalInterval(value) {
+  return validLocalInstant(value.appointment_start, value.timezone) &&
+    validLocalInstant(value.appointment_end, value.timezone) &&
+    Date.parse(value.appointment_end) > Date.parse(value.appointment_start);
+}
+
 function validAvailability(value) {
   if (!exactKeys(value, ['status', 'booked', 'available_times', 'result']) ||
       value.booked !== false || !Array.isArray(value.available_times)) return false;
@@ -122,10 +144,17 @@ function validAvailability(value) {
   const firstSlots = first.split(/, | or /);
   const remainingSlots = remaining?.split(/, | or /) ?? [];
   if (firstSlots.length !== Math.min(4, slots.length)) return false;
-  const offeredLabels = [...firstSlots, ...remainingSlots].sort();
-  const slotLabels = slots.map(slotLabel).sort();
-  return offeredLabels.length === slotLabels.length &&
-    offeredLabels.every((label, index) => label === slotLabels[index]);
+  const offeredLabels = [...firstSlots, ...remainingSlots];
+  if (offeredLabels.length !== slots.length || new Set(offeredLabels).size !== slots.length) return false;
+  const remainingLabels = new Set(offeredLabels);
+  const wallLabels = slots.map(slotLabel);
+  for (const slot of slots) {
+    const plain = slotLabel(slot);
+    const exact = plain + ' (UTC' + instantOffset(slot) + ')';
+    if (!remainingLabels.delete(exact) &&
+        (wallLabels.filter(label => label === plain).length !== 1 || !remainingLabels.delete(plain))) return false;
+  }
+  return remainingLabels.size === 0;
 }
 
 const intentResults = new Map([
@@ -136,11 +165,24 @@ const intentResults = new Map([
   ['operation_failed', 'The appointment operation failed. Ask before preparing a new request.'],
 ]);
 
-export function isAllowedAppointmentResponse(value, operation) {
+export function isAllowedAppointmentResponse(value, operation, args = {}) {
+  const preparedOperation = args.operation;
+  const proposalOperation = operation === prepareName ? preparedOperation : operation;
+  const expectedStart = proposalOperation === 'BookAppointment' ? args.appointment_time :
+    proposalOperation === 'RescheduleAppointment' ? args.new_appointment_time : args.current_appointment_time;
+  const matchesProposal = () => expectedStart === undefined ||
+    Date.parse(expectedStart) === Date.parse(value.appointment_start);
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   if (operation === prepareName && value.status === 'prepared') {
-    return exactKeys(value, ['status', 'intent_id']) &&
-      typeof value.intent_id === 'string' && intentIdPattern.test(value.intent_id);
+    if (typeof value.intent_id !== 'string' || !intentIdPattern.test(value.intent_id)) return false;
+    if (exactKeys(value, ['status', 'intent_id'])) return true; // staged rollout
+    if (!matchesProposal()) return false;
+    const keys = ['status', 'intent_id', 'appointment_start', 'timezone'];
+    if (preparedOperation === 'CancelAppointment') {
+      return exactKeys(value, keys) && validLocalInstant(value.appointment_start, value.timezone);
+    }
+    return (preparedOperation === 'BookAppointment' || preparedOperation === 'RescheduleAppointment') &&
+      exactKeys(value, [...keys, 'appointment_end']) && validLocalInterval(value);
   }
   if (operation === declineName && value.status === 'declined') return exactKeys(value, ['status']);
   if (intentResults.has(value.status)) {
@@ -165,19 +207,30 @@ export function isAllowedAppointmentResponse(value, operation) {
   }
 
   if (operation === 'BookAppointment' && value.status === 'booked') {
-    return exactKeys(value, ['status', 'booked', 'appointment_start', 'appointment_end', 'result']) &&
-      value.booked === true &&
-      validInstant(value.appointment_start) && validInstant(value.appointment_end) &&
-      Date.parse(value.appointment_end) > Date.parse(value.appointment_start) && value.result === bookedMessage;
+    const keys = ['status', 'booked', 'appointment_start', 'appointment_end', 'result'];
+    if (value.booked !== true || value.result !== bookedMessage) return false;
+    if (exactKeys(value, [...keys, 'timezone'])) return matchesProposal() && validLocalInterval(value);
+    return exactKeys(value, keys) && validInstant(value.appointment_start) &&
+      validInstant(value.appointment_end) && Date.parse(value.appointment_end) > Date.parse(value.appointment_start);
   }
-  if (operation === 'BookAppointment' &&
+  if (operation === 'RescheduleAppointment' && value.status === 'rescheduled') {
+    return exactKeys(value, ['status', 'appointment_start', 'appointment_end', 'timezone', 'result']) &&
+      value.result === rescheduledMessage && matchesProposal() && validLocalInterval(value);
+  }
+
+  if (proposalOperation === 'BookAppointment' &&
       (value.status === 'alternatives_available' || value.status === 'no_availability')) {
     return validAvailability(value);
   }
 
   if (!exactKeys(value, ['result'])) return false;
-  if (operation === 'CancelAppointment') return cancellationMessages.has(value.result);
-  if (operation === 'RescheduleAppointment' && rescheduleMessages.has(value.result)) return true;
-  return (operation === 'BookAppointment' || operation === 'RescheduleAppointment') &&
-    validRuleMessage(value.result, operation);
+  if (proposalOperation === 'CancelAppointment') {
+    return cancellationMessages.has(value.result) &&
+      (operation !== prepareName || !value.result.startsWith('The appointment has been cancelled'));
+  }
+  if (proposalOperation === 'RescheduleAppointment' && rescheduleMessages.has(value.result)) {
+    return operation !== prepareName || value.result !== rescheduledMessage;
+  }
+  return (proposalOperation === 'BookAppointment' || proposalOperation === 'RescheduleAppointment') &&
+    validRuleMessage(value.result, proposalOperation);
 }
